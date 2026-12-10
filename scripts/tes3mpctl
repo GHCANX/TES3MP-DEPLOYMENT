@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# tes3mpctl: manage a TES3MP server installed by install.sh.
+set -Eeuo pipefail
+
+# shellcheck source=/dev/null
+if [[ -r /etc/default/tes3mp ]]; then . /etc/default/tes3mp; fi
+DIR="${TES3MP_DIR:-/opt/tes3mp}"
+RUN_USER="${TES3MP_USER:-tes3mp}"
+KEEP="${TES3MP_BACKUP_KEEP:-14}"
+REPO_RAW="${TES3MP_REPO_RAW:-https://raw.githubusercontent.com/GHCANX/TES3MP-DEPLOYMENT/main}"
+CFG="$DIR/config/tes3mp-server.cfg"
+BACKUPS="$DIR/backups"
+UNIT=tes3mp.service
+
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "this command needs root (try: sudo tes3mpctl $*)"; }
+have_systemd() { [[ -d /run/systemd/system ]] && [[ -f /etc/systemd/system/$UNIT ]]; }
+is_running() { have_systemd && systemctl is-active --quiet "$UNIT"; }
+
+usage() {
+  cat <<'EOF'
+Usage: tes3mpctl <command>
+
+  status                 Show whether the server runs, its version and settings
+  start | stop | restart Control the systemd service
+  logs [-f]              Show the server log (-f to follow)
+  run                    Run the server in the foreground (no systemd)
+  backup                 Back up world data and config now
+  backups                List backups
+  restore FILE           Restore a backup (stops and restarts the server)
+  config                 Print the config
+  config get KEY         Print one setting, e.g. hostname or General.port
+  config set KEY VALUE   Change a setting, then restart to apply it
+  config edit            Open the config in $EDITOR
+  update [ARGS]          Back up, then re-run the latest installer (ARGS go to install.sh)
+  version                Print the installed TES3MP version
+EOF
+}
+
+# set_cfg <file> <section> <key> <value>
+set_cfg() {
+  K="$3" V="$4" S="$2" awk '
+    BEGIN { s = ENVIRON["S"]; k = ENVIRON["K"]; v = ENVIRON["V"] }
+    /^\[.*\]/ { if (insec && !done) { print k " = " v; done = 1 } insec = ($0 == "[" s "]") }
+    insec && !done && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { print k " = " v; done = 1; next }
+    { print }
+    END { if (!done) { if (!insec) print "[" s "]"; print k " = " v } }
+  ' "$1" > "$1.tmp" && cat "$1.tmp" > "$1" && rm -f "$1.tmp"
+}
+
+# section_of <key>: the section that holds key, or empty.
+section_of() {
+  K="$1" awk '/^\[.*\]/ { sec = substr($0, 2, length($0) - 2) }
+    $0 ~ "^[[:space:]]*" ENVIRON["K"] "[[:space:]]*=" { print sec; exit }' "$CFG"
+}
+
+get_cfg() { K="$1" awk -F'[[:space:]]*=[[:space:]]*' '$1 == ENVIRON["K"] { print $2; exit }' "$CFG"; }
+
+cmd_status() {
+  echo "TES3MP version : ${TES3MP_VERSION:-unknown}"
+  echo "Install dir    : $DIR"
+  echo "Server name    : $(get_cfg hostname)"
+  echo "Port           : $(get_cfg port)/udp"
+  echo "Max players    : $(get_cfg maximumPlayers)"
+  echo "Public listing : $(get_cfg enabled)"
+  echo "Backups        : $(find "$BACKUPS" -maxdepth 1 -name 'tes3mp-*.tar.gz' 2>/dev/null | wc -l) in $BACKUPS"
+  if have_systemd; then
+    echo "Backup timer   : $(systemctl is-enabled tes3mp-backup.timer 2>/dev/null || echo disabled)"
+    echo
+    systemctl status "$UNIT" --no-pager -n 0 || true
+  fi
+}
+
+cmd_backup() {
+  need_root backup
+  mkdir -p "$BACKUPS"
+  local file
+  file="$BACKUPS/tes3mp-$(date +%Y%m%d-%H%M%S).tar.gz"
+  tar -czf "$file.part" -C "$DIR" server/data config
+  mv "$file.part" "$file"
+  chown "$RUN_USER:" "$file" 2>/dev/null || true
+  echo "Backup written: $file ($(du -h "$file" | cut -f1))"
+  # Keep the newest $KEEP backups.
+  if [[ "$KEEP" -gt 0 ]]; then
+    find "$BACKUPS" -maxdepth 1 -name 'tes3mp-*.tar.gz' -printf '%f\n' | sort -r | tail -n +"$((KEEP + 1))" \
+      | while read -r old; do rm -f "$BACKUPS/$old"; echo "Pruned old backup: $old"; done
+  fi
+}
+
+cmd_restore() {
+  need_root restore
+  local file="${1:-}"
+  [[ -n "$file" ]] || die "usage: tes3mpctl restore FILE (see: tes3mpctl backups)"
+  [[ -f "$file" ]] || file="$BACKUPS/$file"
+  [[ -f "$file" ]] || die "no such backup: $1"
+  tar -tzf "$file" >/dev/null || die "$file is not a valid backup"
+  local was_running=0
+  if is_running; then was_running=1; systemctl stop "$UNIT"; fi
+  local stamp; stamp="$(date +%Y%m%d-%H%M%S)"
+  mv "$DIR/server/data" "$DIR/server/data.before-restore-$stamp"
+  cp -a "$CFG" "$CFG.before-restore-$stamp"
+  tar -xzf "$file" -C "$DIR"
+  chown -R "$RUN_USER:" "$DIR/server/data" "$DIR/config"
+  echo "Restored $file (previous data kept in server/data.before-restore-$stamp)"
+  if [[ $was_running -eq 1 ]]; then systemctl start "$UNIT"; fi
+}
+
+cmd_config() {
+  case "${1:-show}" in
+    show) cat "$CFG" ;;
+    get)  [[ -n "${2:-}" ]] || die "usage: tes3mpctl config get KEY"; get_cfg "${2##*.}" ;;
+    set)
+      need_root config set
+      [[ $# -ge 3 ]] || die "usage: tes3mpctl config set KEY VALUE"
+      local key="$2" sec
+      if [[ "$key" == *.* ]]; then sec="${key%%.*}"; key="${key#*.}"; else sec="$(section_of "$key")"; fi
+      [[ -n "$sec" ]] || die "unknown key '$key'; use SECTION.KEY, e.g. General.hostname"
+      set_cfg "$CFG" "$sec" "$key" "$3"
+      echo "Set [$sec] $key = $3. Apply it with: sudo tes3mpctl restart"
+      ;;
+    edit) need_root config edit; "${EDITOR:-nano}" "$CFG" ;;
+    *) die "usage: tes3mpctl config [show|get|set|edit]" ;;
+  esac
+}
+
+cmd_update() {
+  need_root update
+  [[ -d "$DIR/server/data" ]] && cmd_backup
+  local tmp; tmp="$(mktemp)"
+  curl -fsSL --retry 3 "$REPO_RAW/install.sh" -o "$tmp" || die "could not download the installer"
+  bash "$tmp" --yes --dir "$DIR" --user "$RUN_USER" "$@"
+  rm -f "$tmp"
+}
+
+cmd_run() {
+  local run=("$DIR/current/tes3mp-server")
+  if [[ $EUID -eq 0 && "$RUN_USER" != root ]]; then
+    exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups env HOME="$DIR/home" "${run[@]}"
+  fi
+  exec env HOME="$DIR/home" "${run[@]}"
+}
+
+case "${1:-}" in
+  status)  cmd_status ;;
+  start|stop|restart) need_root "$1"; have_systemd || die "no systemd service installed; use: tes3mpctl run"; systemctl "$1" "$UNIT" ;;
+  logs)    shift; if have_systemd; then journalctl -a -u "$UNIT" --no-pager -n 200 "$@"; else find "$DIR/home/.config/openmw" -name '*.log' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2- | xargs -r tail -n 200; fi ;;
+  run)     cmd_run ;;
+  backup)  cmd_backup ;;
+  backups) ls -lh "$BACKUPS"/tes3mp-*.tar.gz 2>/dev/null || echo "No backups yet." ;;
+  restore) shift; cmd_restore "$@" ;;
+  config)  shift; cmd_config "$@" ;;
+  update)  shift; cmd_update "$@" ;;
+  version) echo "${TES3MP_VERSION:-unknown}" ;;
+  -h|--help|help|"") usage ;;
+  *) usage; exit 1 ;;
+esac

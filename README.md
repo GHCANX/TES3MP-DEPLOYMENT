@@ -1,36 +1,93 @@
 # TES3MP-DEPLOYMENT
-## About
-This script was developed to automate the deployment of the tes3mp server onto a fresh Debian 12 VPS.<br>
-The script will install dependencies, then prompt you for the name your server will as it will appear in the tes3mp server browser.<br>
 
-## Instructions
-Using Linode, create a VPS. For this deployment we select the following settings:
-Image: Debian 12
-Plan: 1GB Shared CPU ($5/month)
+[![CI](https://github.com/GHCANX/TES3MP-DEPLOYMENT/actions/workflows/ci.yml/badge.svg)](https://github.com/GHCANX/TES3MP-DEPLOYMENT/actions/workflows/ci.yml)
 
-Using a shell, connect to your VPS:<br>
-```ssh root@vpsdomain.com```
-<br>
-Download the start.sh from our repository:<br>
+Deploy a [TES3MP](https://github.com/TES3MP/TES3MP) (Morrowind multiplayer) dedicated server in one command, on a Linux VPS or with Docker.
 
-```wget https://raw.githubusercontent.com/RowenPM/TES3MP-DEPLOYMENT/main/start.sh```
-<br>
-Use the following command to enable it as an executable and execute it to deploy the server:<br>
-```chmod +x start.sh && ./start.sh```<br>
+Currently pinned to **TES3MP 0.8.1**, the latest upstream release. A weekly workflow opens an issue when a newer one comes out.
 
+## Option 1: install on a Linux server
 
+Works on Debian 12/13, Ubuntu 22.04/24.04, Fedora, Rocky/Alma/RHEL 9 and Arch, on x86_64. A 1 GB VPS is enough for a small group.
 
-## Detailed explanation
-The script first prompts you for your server's display name, which is the only input required during the script.
-Afterwards, the script updates and upgrades the packages of the system which it is running on, and installs all required packages:
-- libluajit-5.1-2 which is required for the server
-- screen which is used to run the server process in the background
-- ufw which is a firewall to only allow traffic on three specific ports:
-   - 22 (SSH)
-   - 25565 (TES3MP)
-   - 25560 (Server Masterlist)
+```bash
+curl -fsSL https://raw.githubusercontent.com/GHCANX/TES3MP-DEPLOYMENT/main/install.sh \
+  | sudo bash -s -- --name "My Morrowind server"
+```
 
-It enables the firewall, and then it downloads the official TES3MP 0.8.1 server build, extracts it, cleans up the archive, navigates into the folder and manipulates the server config to add the server display name and change the verbosity of the logs.
-The final thing it does is launch the tes3mp server in a detached screen, and provide you a confirmation message.
+That's it. The installer:
 
-You can now open tes3mp server browser and find your server according to the name entered
+- installs the only runtime dependency (LuaJIT) and downloads the server build, checking its SHA-256
+- creates a `tes3mp` system user and installs to `/opt/tes3mp`
+- keeps your world data and config outside the server build, so upgrades never touch them
+- runs the server as a hardened systemd service that restarts on crash and starts on boot
+- opens UDP 25565 (and keeps SSH open) with ufw or firewalld
+- schedules a daily backup, keeping the last 14
+
+Running it again is safe. It keeps your world and only changes the settings you pass. Useful options:
+
+| Option | Default | |
+|---|---|---|
+| `--name NAME` | asks, or `TES3MP server` | Name in the server browser |
+| `--password PASS` | none | Server password |
+| `--port PORT` | 25565 | UDP port |
+| `--max-players N` | 64 | |
+| `--private` | public | Hide from the public server browser |
+| `--no-firewall` / `--no-service` / `--no-backups` | | Skip those parts |
+| `--yes` | | Never prompt (for automation, cloud-init) |
+
+See `install.sh --help` for all of them. Each also has an environment variable (`TES3MP_NAME`, `TES3MP_PASSWORD`, ...).
+
+### Managing the server
+
+```bash
+tes3mpctl status                 # running? version, name, port, backups
+sudo tes3mpctl restart           # also start / stop
+tes3mpctl logs -f                # follow the log
+sudo tes3mpctl config set hostname "New name" && sudo tes3mpctl restart
+sudo tes3mpctl backup            # backups go to /opt/tes3mp/backups
+sudo tes3mpctl restore tes3mp-20261210-090000.tar.gz
+sudo tes3mpctl update            # back up, then re-run the latest installer
+```
+
+| Path | What |
+|---|---|
+| `/opt/tes3mp/config/tes3mp-server.cfg` | Server config |
+| `/opt/tes3mp/server/` | CoreScripts and world data (`server/data`) |
+| `/opt/tes3mp/backups/` | Backups |
+| `/opt/tes3mp/releases/<version>/` | Server builds; `current` points at the active one |
+
+## Option 2: Docker
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/GHCANX/TES3MP-DEPLOYMENT/main/docker-compose.yml
+# edit TES3MP_NAME and the other settings in docker-compose.yml, then:
+docker compose up -d
+```
+
+Or without compose:
+
+```bash
+docker run -d --name tes3mp --restart unless-stopped \
+  -p 25565:25565/udp -v tes3mp-data:/data \
+  -e TES3MP_NAME="My Morrowind server" \
+  ghcr.io/ghcanx/tes3mp-deployment:latest
+```
+
+Back up with `docker exec tes3mp tes3mp backup` (written to `/data/backups` in the volume). More in [docs/docker.md](docs/docker.md).
+
+## Hosting guides
+
+[docs/hosting.md](docs/hosting.md) covers picking a VPS (Hetzner, DigitalOcean, Linode, Vultr, Oracle's free tier), cloud firewalls, and hosting from home.
+
+## Players
+
+Players need Morrowind with Tribunal and Bloodmoon, and the TES3MP 0.8.1 client from the [TES3MP releases page](https://github.com/TES3MP/TES3MP/releases). Your server shows up in the client's server browser, or they can connect directly to `<your IP>:25565`.
+
+## Updating the pinned TES3MP version
+
+Change `versions.env` (version, download URL, SHA-256) in a pull request. CI installs and starts the server on every supported system and builds the Docker image before it can merge. Merging to `main` publishes a new image to `ghcr.io/ghcanx/tes3mp-deployment`.
+
+## Credits
+
+Based on the original Debian 12 deployment script by Rowen Paredes-Morris. TES3MP is by the TES3MP team and is not affiliated with this project.

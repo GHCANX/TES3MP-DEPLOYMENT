@@ -1,0 +1,32 @@
+name: Check upstream TES3MP release
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"   # Mondays 09:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Compare with versions.env
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pinned="$(grep '^TES3MP_VERSION=' versions.env | cut -d= -f2)"
+          latest="$(gh api repos/TES3MP/TES3MP/releases/latest --jq .tag_name)"
+          latest="${latest#tes3mp-}"
+          echo "pinned=$pinned latest=$latest"
+          if [ "$latest" = "$pinned" ]; then exit 0; fi
+          title="TES3MP $latest is available (pinned: $pinned)"
+          if gh issue list --state open --search "$title in:title" --json number --jq 'length' | grep -qv '^0$'; then
+            echo "Issue already open"; exit 0
+          fi
+          gh issue create --title "$title" --body "A new TES3MP release is out: https://github.com/TES3MP/TES3MP/releases/tag/tes3mp-$latest
+
+          To update, put its Linux x86_64 server build URL and SHA-256 in \`versions.env\` and open a pull request; CI will test it on every supported system."
