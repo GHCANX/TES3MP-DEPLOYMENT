@@ -1,0 +1,24 @@
+# Run with: docker compose up -d
+# Change the settings below, then `docker compose up -d` again to apply them.
+services:
+  tes3mp:
+    image: ghcr.io/ghcanx/tes3mp-deployment:latest
+    build: .                      # used by `docker compose build` or when the image can't be pulled
+    container_name: tes3mp
+    restart: unless-stopped
+    ports:
+      - "25565:25565/udp"         # keep both sides equal to TES3MP_PORT
+    environment:
+      TES3MP_NAME: "My TES3MP server"
+      TES3MP_PASSWORD: ""         # empty for no password
+      TES3MP_MAX_PLAYERS: "64"
+      TES3MP_MASTER: "true"       # false hides it from the public server browser
+      TES3MP_LOG_LEVEL: "1"
+      TES3MP_PORT: "25565"
+      TES3MP_BACKUP_KEEP: "14"
+    volumes:
+      - tes3mp-data:/data
+    stop_grace_period: 30s
+
+volumes:
+  tes3mp-data:
