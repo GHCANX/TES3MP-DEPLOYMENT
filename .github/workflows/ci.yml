@@ -47,6 +47,8 @@ jobs:
         run: |
           timeout 15 tes3mpctl run > server.log 2>&1 || true
           cat server.log
+          sleep 1
+          if grep -qs "^tes3mp-server" /proc/[0-9]*/comm; then echo "server still running after stop"; exit 1; fi
           grep -q 'Called "OnServerPostInit"' server.log
           if grep -q 'Lua script .* error' server.log; then exit 1; fi
       - name: Custom scripts (mods)
@@ -59,6 +61,7 @@ jobs:
           cat scripts.txt /opt/tes3mp/server/scripts/customScripts.lua
           grep -qx cimod scripts.txt
           timeout 15 tes3mpctl run > mod.log 2>&1 || true
+          cat mod.log
           grep -q 'CI MOD LOADED' mod.log
       - name: Staff ranks
         run: |

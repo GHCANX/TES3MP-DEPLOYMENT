@@ -348,7 +348,11 @@ cmd_uninstall() {
 }
 
 cmd_run() {
-  local run=("$DIR/current/tes3mp-server")
+  # Run the binary itself, not the bash wrapper next to it: the wrapper does not pass
+  # signals on, so stopping it would leave the server running.
+  cd "$DIR/current"
+  export LD_LIBRARY_PATH="$DIR/current/lib"
+  local run=("$DIR/current/tes3mp-server.x86_64")
   if [[ $EUID -eq 0 && "$RUN_USER" != root ]]; then
     exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups env HOME="$DIR/home" "${run[@]}"
   fi

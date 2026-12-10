@@ -345,8 +345,9 @@ Type=simple
 User=$SERVICE_USER
 Group=$SERVICE_USER
 Environment=HOME=$INSTALL_DIR/home
+Environment=LD_LIBRARY_PATH=$INSTALL_DIR/current/lib
 WorkingDirectory=$INSTALL_DIR/current
-ExecStart=$INSTALL_DIR/current/tes3mp-server
+ExecStart=$INSTALL_DIR/current/tes3mp-server.x86_64
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
