@@ -30,6 +30,7 @@ SERVICE=1
 BACKUPS=1
 BACKUP_KEEP="${TES3MP_BACKUP_KEEP:-14}"
 UPGRADE_SYSTEM=0
+AUTO_UPDATES=0
 ASSUME_YES=0
 
 # Empty when piped from curl, so support files then come from the repo.
@@ -67,6 +68,7 @@ Install
       --no-backups         Do not schedule daily backups
       --backup-keep N      Number of backups to keep (default 14)
       --upgrade-system     Also upgrade all system packages first
+      --auto-updates       Turn on automatic OS security updates (apt and dnf systems)
   -y, --yes                Never prompt; use defaults for anything not given
   -h, --help               Show this help
 
@@ -96,6 +98,7 @@ while [[ $# -gt 0 ]]; do
     --no-backups)     BACKUPS=0; shift ;;
     --backup-keep)    BACKUP_KEEP="${2?}"; shift 2 ;;
     --upgrade-system) UPGRADE_SYSTEM=1; shift ;;
+    --auto-updates)   AUTO_UPDATES=1; shift ;;
     -y|--yes)         ASSUME_YES=1; shift ;;
     -h|--help)        usage; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
@@ -139,7 +142,7 @@ install_packages() {
       export DEBIAN_FRONTEND=noninteractive
       apt-get update -y -q
       if [[ $UPGRADE_SYSTEM -eq 1 ]]; then apt-get upgrade -y -q; fi
-      apt-get install -y -q --no-install-recommends ca-certificates curl tar gzip libluajit-5.1-2
+      apt-get install -y -q --no-install-recommends ca-certificates curl tar gzip jq luajit libluajit-5.1-2
       # Do not install the distro lua-cjson: it lacks functions CoreScripts call and stops the server.
       if [[ $FIREWALL -eq 1 ]] && ! command -v firewall-cmd >/dev/null; then
         apt-get install -y -q --no-install-recommends ufw
@@ -148,7 +151,7 @@ install_packages() {
     dnf)
       if [[ $UPGRADE_SYSTEM -eq 1 ]]; then dnf upgrade -y -q; fi
       # Images with curl-minimal conflict with the full curl package, so only add curl if missing.
-      local pkgs=(ca-certificates tar gzip findutils gawk util-linux bzip2-libs luajit shadow-utils)
+      local pkgs=(ca-certificates tar gzip findutils gawk util-linux bzip2-libs jq luajit shadow-utils)
       command -v curl >/dev/null || pkgs+=(curl)
       if ! dnf install -y -q "${pkgs[@]}"; then
         # RHEL, Rocky and Alma ship luajit in EPEL.
@@ -157,7 +160,7 @@ install_packages() {
       ;;
     pacman)
       if [[ $UPGRADE_SYSTEM -eq 1 ]]; then pacman -Syu --noconfirm; fi
-      pacman -Sy --noconfirm --needed ca-certificates curl tar gzip findutils gawk util-linux luajit
+      pacman -Sy --noconfirm --needed ca-certificates curl tar gzip findutils gawk util-linux jq luajit
       ;;
   esac
 }
@@ -303,6 +306,31 @@ if [[ $FIREWALL -eq 1 ]]; then
   fi
 fi
 
+# ---- automatic OS security updates ---------------------------------------------------------
+if [[ $AUTO_UPDATES -eq 1 ]]; then
+  case "$PKG" in
+    apt)
+      log "Turning on automatic security updates (unattended-upgrades)"
+      apt-get install -y -q --no-install-recommends unattended-upgrades
+      printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' > /etc/apt/apt.conf.d/20auto-upgrades
+      ;;
+    dnf)
+      log "Turning on automatic security updates (dnf-automatic)"
+      if dnf install -y -q dnf-automatic >/dev/null 2>&1 && [[ -f /etc/dnf/automatic.conf ]]; then
+        sed -i -e 's/^upgrade_type *=.*/upgrade_type = security/' -e 's/^apply_updates *=.*/apply_updates = yes/' /etc/dnf/automatic.conf
+        if [[ $HAVE_SYSTEMD -eq 1 ]]; then systemctl enable --now dnf-automatic.timer >/dev/null 2>&1 || true; fi
+      elif dnf install -y -q dnf5-plugin-automatic >/dev/null 2>&1; then
+        mkdir -p /etc/dnf
+        printf '[commands]\nupgrade_type = security\napply_updates = yes\n' > /etc/dnf/automatic.conf
+        if [[ $HAVE_SYSTEMD -eq 1 ]]; then systemctl enable --now dnf5-automatic.timer >/dev/null 2>&1 || true; fi
+      else
+        warn "could not set up automatic updates with dnf"
+      fi
+      ;;
+    pacman) warn "--auto-updates is not supported on Arch; update with pacman -Syu yourself" ;;
+  esac
+fi
+
 # ---- service --------------------------------------------------------------------------------------
 if [[ $SERVICE -eq 1 && $HAVE_SYSTEMD -eq 1 ]]; then
   log "Installing systemd service"
@@ -378,7 +406,7 @@ TES3MP $VERSION is $STARTED.
   Address     : ${IP:-<server IP>}:$GAME_PORT (UDP)
   Config      : $CFG
   World data  : $INSTALL_DIR/server/data
-  Manage it   : tes3mpctl status | logs | restart | backup | update | config
+  Manage it   : tes3mpctl help  (status, logs, admin, script add, backup, ...)
 
 If your host has its own cloud firewall (security group), also allow UDP $GAME_PORT there.
 EOF

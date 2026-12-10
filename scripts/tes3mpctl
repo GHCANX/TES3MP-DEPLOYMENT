@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# tes3mpctl: manage a TES3MP server installed by install.sh.
+# tes3mpctl: manage a TES3MP server installed by install.sh or running in the Docker image.
 set -Eeuo pipefail
+# Backups and the config hold the server password: keep them private.
+umask 027
 
 # shellcheck source=/dev/null
 if [[ -r /etc/default/tes3mp ]]; then . /etc/default/tes3mp; fi
@@ -8,35 +10,66 @@ DIR="${TES3MP_DIR:-/opt/tes3mp}"
 RUN_USER="${TES3MP_USER:-tes3mp}"
 KEEP="${TES3MP_BACKUP_KEEP:-14}"
 REPO_RAW="${TES3MP_REPO_RAW:-https://raw.githubusercontent.com/GHCANX/TES3MP-DEPLOYMENT/main}"
-CFG="$DIR/config/tes3mp-server.cfg"
-BACKUPS="$DIR/backups"
+# Paths can be overridden; the Docker image points them into /data.
+SERVER_DIR="${TES3MP_SERVER_DIR:-$DIR/server}"
+CFG="${TES3MP_CONFIG:-$DIR/config/tes3mp-server.cfg}"
+BACKUPS="${TES3MP_BACKUPS:-$DIR/backups}"
+DATA="$SERVER_DIR/data"
+CUSTOM="$SERVER_DIR/scripts/custom"
+CUSTOM_LOADER="$SERVER_DIR/scripts/customScripts.lua"
 UNIT=tes3mp.service
+IN_DOCKER=0
+# Set by our Docker image.
+if [[ -n "${TES3MP_IN_CONTAINER:-}" ]]; then IN_DOCKER=1; fi
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 need_root() { [[ $EUID -eq 0 ]] || die "this command needs root (try: sudo tes3mpctl $*)"; }
 have_systemd() { [[ -d /run/systemd/system ]] && [[ -f /etc/systemd/system/$UNIT ]]; }
 is_running() { have_systemd && systemctl is-active --quiet "$UNIT"; }
+# Give files we create to whoever owns the server folder (the tes3mp user, or PUID:PGID in Docker).
+own() { chown -R "$(stat -c %u:%g "$SERVER_DIR")" "$@" 2>/dev/null || true; }
 
 usage() {
   cat <<'EOF'
 Usage: tes3mpctl <command>
 
+Server
   status                 Show whether the server runs, its version and settings
   start | stop | restart Control the systemd service
   logs [-f]              Show the server log (-f to follow)
   run                    Run the server in the foreground (no systemd)
-  backup                 Back up world data and config now
-  backups                List backups
-  restore FILE           Restore a backup (stops and restarts the server)
+
+Players
+  players                List player accounts and their staff rank
+  admin NAME [RANK]      Set a player's staff rank: 0 player, 1 moderator,
+                         2 admin, 3 server owner (default 2)
+
+Mods (Lua scripts in server/scripts/custom)
+  script list            List installed scripts
+  script add SOURCE [--as NAME]
+                         Install a .lua file from a path or URL and load it
+  script remove NAME     Unload and delete a script
+
+Config
   config                 Print the config
   config get KEY         Print one setting, e.g. hostname or General.port
   config set KEY VALUE   Change a setting, then restart to apply it
   config edit            Open the config in $EDITOR
+
+Backups
+  backup                 Back up world data, config and custom scripts now
+  backups                List backups
+  restore FILE           Restore a backup (stops and restarts the server)
+
+Maintenance
   update [ARGS]          Back up, then re-run the latest installer (ARGS go to install.sh)
+  uninstall [--purge]    Remove the service and program; keeps world data and
+                         backups unless --purge
   version                Print the installed TES3MP version
 EOF
 }
 
+# ---- config helpers -------------------------------------------------------------------
 # set_cfg <file> <section> <key> <value>
 set_cfg() {
   K="$3" V="$4" S="$2" awk '
@@ -48,7 +81,6 @@ set_cfg() {
   ' "$1" > "$1.tmp" && cat "$1.tmp" > "$1" && rm -f "$1.tmp"
 }
 
-# section_of <key>: the section that holds key, or empty.
 section_of() {
   K="$1" awk '/^\[.*\]/ { sec = substr($0, 2, length($0) - 2) }
     $0 ~ "^[[:space:]]*" ENVIRON["K"] "[[:space:]]*=" { print sec; exit }' "$CFG"
@@ -56,13 +88,17 @@ section_of() {
 
 get_cfg() { K="$1" awk -F'[[:space:]]*=[[:space:]]*' '$1 == ENVIRON["K"] { print $2; exit }' "$CFG"; }
 
+installed_version() { echo "${TES3MP_VERSION:-$(cat /opt/tes3mp/VERSION 2>/dev/null || echo unknown)}"; }
+
+# ---- status ---------------------------------------------------------------------------
 cmd_status() {
-  echo "TES3MP version : ${TES3MP_VERSION:-unknown}"
-  echo "Install dir    : $DIR"
+  echo "TES3MP version : $(installed_version)"
   echo "Server name    : $(get_cfg hostname)"
   echo "Port           : $(get_cfg port)/udp"
   echo "Max players    : $(get_cfg maximumPlayers)"
   echo "Public listing : $(get_cfg enabled)"
+  echo "Accounts       : $(find "$DATA/player" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)"
+  echo "Custom scripts : $(script_names | grep -c . || true)"
   echo "Backups        : $(find "$BACKUPS" -maxdepth 1 -name 'tes3mp-*.tar.gz' 2>/dev/null | wc -l) in $BACKUPS"
   if have_systemd; then
     echo "Backup timer   : $(systemctl is-enabled tes3mp-backup.timer 2>/dev/null || echo disabled)"
@@ -71,16 +107,25 @@ cmd_status() {
   fi
 }
 
+# ---- backups ----------------------------------------------------------------------------
+# A backup holds data/, config/tes3mp-server.cfg, scripts/custom/ and scripts/customScripts.lua.
 cmd_backup() {
-  need_root backup
+  [[ $EUID -eq 0 || -w "$BACKUPS" ]] || die "this command needs root (try: sudo tes3mpctl backup)"
   mkdir -p "$BACKUPS"
-  local file
+  local file stage
   file="$BACKUPS/tes3mp-$(date +%Y%m%d-%H%M%S).tar.gz"
-  tar -czf "$file.part" -C "$DIR" server/data config
+  stage="$(mktemp -d)"
+  mkdir -p "$stage/config" "$stage/scripts"
+  ln -s "$DATA" "$stage/data"
+  ln -s "$CFG" "$stage/config/tes3mp-server.cfg"
+  if [[ -d "$CUSTOM" ]]; then ln -s "$CUSTOM" "$stage/scripts/custom"; fi
+  if [[ -f "$CUSTOM_LOADER" ]]; then ln -s "$CUSTOM_LOADER" "$stage/scripts/customScripts.lua"; fi
+  # -h stores the files the links point to, under these stable names.
+  tar -czhf "$file.part" -C "$stage" data config scripts
+  rm -rf "$stage"
   mv "$file.part" "$file"
-  chown "$RUN_USER:" "$file" 2>/dev/null || true
+  own "$file"
   echo "Backup written: $file ($(du -h "$file" | cut -f1))"
-  # Keep the newest $KEEP backups.
   if [[ "$KEEP" -gt 0 ]]; then
     find "$BACKUPS" -maxdepth 1 -name 'tes3mp-*.tar.gz' -printf '%f\n' | sort -r | tail -n +"$((KEEP + 1))" \
       | while read -r old; do rm -f "$BACKUPS/$old"; echo "Pruned old backup: $old"; done
@@ -89,47 +134,217 @@ cmd_backup() {
 
 cmd_restore() {
   need_root restore
+  if [[ $IN_DOCKER -eq 1 ]] && grep -qs '^tes3mp-server' /proc/[0-9]*/comm; then
+    die "stop the server first: docker compose stop, then docker compose run --rm tes3mp tes3mpctl restore FILE"
+  fi
   local file="${1:-}"
   [[ -n "$file" ]] || die "usage: tes3mpctl restore FILE (see: tes3mpctl backups)"
   [[ -f "$file" ]] || file="$BACKUPS/$file"
   [[ -f "$file" ]] || die "no such backup: $1"
-  tar -tzf "$file" >/dev/null || die "$file is not a valid backup"
+  local tmp; tmp="$(mktemp -d)"
+  tar -xzf "$file" -C "$tmp" || die "$file is not a valid backup"
+  # Older backups stored server/data instead of data.
+  if [[ -d "$tmp/server/data" ]]; then mv "$tmp/server/data" "$tmp/data"; fi
+  [[ -d "$tmp/data" && -f "$tmp/config/tes3mp-server.cfg" ]] || die "$file is not a TES3MP backup"
   local was_running=0
   if is_running; then was_running=1; systemctl stop "$UNIT"; fi
   local stamp; stamp="$(date +%Y%m%d-%H%M%S)"
-  mv "$DIR/server/data" "$DIR/server/data.before-restore-$stamp"
+  mv "$DATA" "$DATA.before-restore-$stamp"
+  mv "$tmp/data" "$DATA"
   cp -a "$CFG" "$CFG.before-restore-$stamp"
-  tar -xzf "$file" -C "$DIR"
-  chown -R "$RUN_USER:" "$DIR/server/data" "$DIR/config"
-  echo "Restored $file (previous data kept in server/data.before-restore-$stamp)"
+  cat "$tmp/config/tes3mp-server.cfg" > "$CFG"
+  if [[ -d "$tmp/scripts/custom" ]]; then rm -rf "$CUSTOM"; mv "$tmp/scripts/custom" "$CUSTOM"; fi
+  if [[ -f "$tmp/scripts/customScripts.lua" ]]; then cat "$tmp/scripts/customScripts.lua" > "$CUSTOM_LOADER"; fi
+  rm -rf "$tmp"
+  own "$DATA" "$CUSTOM" "$CUSTOM_LOADER" "$CFG"
+  echo "Restored $file (previous world data kept in $DATA.before-restore-$stamp)"
   if [[ $was_running -eq 1 ]]; then systemctl start "$UNIT"; fi
 }
 
+# ---- players ----------------------------------------------------------------------------
+# Account files are named like the server names them, and looked up case-insensitively.
+player_file() {
+  local name
+  name="$(printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/:/;/g' -e 's/\./,/g')"
+  find "$DATA/player" -maxdepth 1 -iname "$name.json" 2>/dev/null | head -n1
+}
+
+need_jq() { command -v jq >/dev/null || die "jq is required (re-run install.sh to install it)"; }
+
+cmd_players() {
+  need_jq
+  local f any=0
+  printf '%-28s %s\n' ACCOUNT RANK
+  for f in "$DATA"/player/*.json; do
+    [[ -e "$f" ]] || continue
+    any=1
+    printf '%-28s %s\n' "$(basename "$f" .json)" \
+      "$(jq -r '["player","moderator","admin","owner"][.settings.staffRank // 0] // "?"' "$f")"
+  done
+  [[ $any -eq 1 ]] || echo "(no accounts yet: players appear after their first login)"
+}
+
+cmd_admin() {
+  need_jq
+  local name="${1:-}" rank="${2:-2}"
+  [[ -n "$name" ]] || die "usage: tes3mpctl admin NAME [0|1|2|3]"
+  [[ "$rank" =~ ^[0-3]$ ]] || die "rank must be 0 (player), 1 (moderator), 2 (admin) or 3 (owner)"
+  local f; f="$(player_file "$name")"
+  [[ -n "$f" ]] || die "no account named '$name'. The player must log in once first (see: tes3mpctl players)"
+  [[ -w "$f" ]] || die "this command needs root (try: sudo tes3mpctl admin $*)"
+  jq --argjson r "$rank" '.settings.staffRank = $r' "$f" > "$f.tmp"
+  cat "$f.tmp" > "$f"; rm -f "$f.tmp"
+  echo "$(basename "$f" .json) is now rank $rank ($(echo player moderator admin owner | cut -d' ' -f$((rank + 1))))."
+  echo "If they are logged in now, ask them to log out and back in: the server saves over this on logout."
+}
+
+# ---- custom scripts -------------------------------------------------------------------------
+script_names() {
+  [[ -f "$CUSTOM_LOADER" ]] || return 0
+  sed -n 's/^require("custom\/\(.*\)")[[:space:]]*$/\1/p' "$CUSTOM_LOADER"
+}
+
+script_add() {
+  local src="" name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --as) name="${2?}"; shift 2 ;;
+      *) src="$1"; shift ;;
+    esac
+  done
+  [[ -n "$src" ]] || die "usage: tes3mpctl script add PATH_OR_URL [--as NAME]"
+  [[ $EUID -eq 0 || -w "$SERVER_DIR/scripts" ]] || die "this command needs root (try: sudo tes3mpctl script add ...)"
+  if [[ -z "$name" ]]; then name="$(basename "${src%%\?*}" .lua)"; fi
+  [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "script name '$name' must be letters, digits, - or _ (use --as NAME)"
+  mkdir -p "$CUSTOM"
+  local tmp; tmp="$(mktemp)"
+  if [[ "$src" =~ ^https?:// ]]; then
+    # A github.com file page link becomes its raw file link.
+    src="$(sed -E 's#^https://github\.com/([^/]+)/([^/]+)/blob/#https://raw.githubusercontent.com/\1/\2/#' <<<"$src")"
+    curl -fsSL --retry 3 "$src" -o "$tmp" || { rm -f "$tmp"; die "could not download $src"; }
+  else
+    [[ -f "$src" ]] || { rm -f "$tmp"; die "no such file: $src"; }
+    cp "$src" "$tmp"
+  fi
+  if head -c 512 "$tmp" | grep -qi '<html'; then rm -f "$tmp"; die "$src is a web page, not a Lua file (use the raw file link)"; fi
+  if command -v luajit >/dev/null && ! luajit -bl "$tmp" >/dev/null 2>&1; then
+    rm -f "$tmp"; die "$src has Lua syntax errors; not installed"
+  fi
+  install -m 0644 "$tmp" "$CUSTOM/$name.lua"; rm -f "$tmp"
+  if ! script_names | grep -qx "$name"; then
+    printf 'require("custom/%s")\n' "$name" >> "$CUSTOM_LOADER"
+  fi
+  own "$CUSTOM" "$CUSTOM_LOADER"
+  echo "Installed custom/$name.lua and added it to customScripts.lua. Restart the server to load it."
+}
+
+script_remove() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "usage: tes3mpctl script remove NAME"
+  script_names | grep -qx "$name" || [[ -f "$CUSTOM/$name.lua" ]] || die "no script named '$name'"
+  [[ -w "$CUSTOM_LOADER" ]] || die "this command needs root (try: sudo tes3mpctl script remove $name)"
+  N="$name" awk '$0 != "require(\"custom/" ENVIRON["N"] "\")"' "$CUSTOM_LOADER" > "$CUSTOM_LOADER.tmp"
+  cat "$CUSTOM_LOADER.tmp" > "$CUSTOM_LOADER"; rm -f "$CUSTOM_LOADER.tmp"
+  rm -f "$CUSTOM/$name.lua"
+  echo "Removed $name. Restart the server to unload it."
+}
+
+cmd_script() {
+  case "${1:-list}" in
+    list)
+      local n any=0
+      while read -r n; do
+        [[ -n "$n" ]] || continue
+        any=1
+        if [[ -f "$CUSTOM/$n.lua" ]]; then echo "$n"; else echo "$n (file missing)"; fi
+      done < <(script_names)
+      [[ $any -eq 1 ]] || echo "(no custom scripts)"
+      ;;
+    add) shift; script_add "$@" ;;
+    remove|rm) shift; script_remove "$@" ;;
+    *) die "usage: tes3mpctl script [list|add|remove]" ;;
+  esac
+}
+
+# ---- config -------------------------------------------------------------------------------
 cmd_config() {
   case "${1:-show}" in
     show) cat "$CFG" ;;
     get)  [[ -n "${2:-}" ]] || die "usage: tes3mpctl config get KEY"; get_cfg "${2##*.}" ;;
     set)
-      need_root config set
+      [[ -w "$CFG" ]] || die "this command needs root (try: sudo tes3mpctl config set ...)"
       [[ $# -ge 3 ]] || die "usage: tes3mpctl config set KEY VALUE"
       local key="$2" sec
       if [[ "$key" == *.* ]]; then sec="${key%%.*}"; key="${key#*.}"; else sec="$(section_of "$key")"; fi
       [[ -n "$sec" ]] || die "unknown key '$key'; use SECTION.KEY, e.g. General.hostname"
       set_cfg "$CFG" "$sec" "$key" "$3"
-      echo "Set [$sec] $key = $3. Apply it with: sudo tes3mpctl restart"
+      echo "Set [$sec] $key = $3. Restart the server to apply it."
+      if [[ $IN_DOCKER -eq 1 ]]; then
+        echo "Note: in Docker, TES3MP_* environment variables are applied on every start and win over this."
+      fi
       ;;
-    edit) need_root config edit; "${EDITOR:-nano}" "$CFG" ;;
+    edit) [[ -w "$CFG" ]] || die "this command needs root"; "${EDITOR:-nano}" "$CFG" ;;
     *) die "usage: tes3mpctl config [show|get|set|edit]" ;;
   esac
 }
 
+# ---- maintenance --------------------------------------------------------------------------
 cmd_update() {
   need_root update
-  [[ -d "$DIR/server/data" ]] && cmd_backup
+  [[ $IN_DOCKER -eq 0 ]] || die "in Docker, update with: docker compose pull && docker compose up -d"
+  if [[ -d "$DATA" ]]; then cmd_backup; fi
   local tmp; tmp="$(mktemp)"
   curl -fsSL --retry 3 "$REPO_RAW/install.sh" -o "$tmp" || die "could not download the installer"
   bash "$tmp" --yes --dir "$DIR" --user "$RUN_USER" "$@"
   rm -f "$tmp"
+}
+
+cmd_uninstall() {
+  need_root uninstall
+  [[ $IN_DOCKER -eq 0 ]] || die "in Docker, remove the container (and its volume to delete the data)"
+  [[ "$DIR" =~ ^/.+/.+ || "$DIR" == /opt/* ]] && [[ -d "$DIR/server" || -d "$DIR/releases" ]] \
+    || die "refusing to uninstall: $DIR does not look like a TES3MP install"
+  local purge=0 yes=0 a ans
+  for a in "$@"; do
+    case "$a" in
+      --purge) purge=1 ;;
+      -y|--yes) yes=1 ;;
+      *) die "usage: tes3mpctl uninstall [--purge] [--yes]" ;;
+    esac
+  done
+  if [[ $yes -eq 0 ]]; then
+    [[ -t 0 ]] || die "not a terminal: pass --yes to confirm"
+    if [[ $purge -eq 1 ]]; then
+      read -r -p "Delete TES3MP and ALL world data and backups in $DIR? Type 'delete' to confirm: " ans
+      [[ "$ans" == delete ]] || die "cancelled"
+    else
+      read -r -p "Remove the TES3MP service and program? World data and backups are kept. [y/N] " ans
+      [[ "$ans" =~ ^[Yy] ]] || die "cancelled"
+    fi
+  fi
+  if [[ -d /run/systemd/system ]]; then
+    systemctl disable --now tes3mp.service tes3mp-backup.timer >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/tes3mp.service /etc/systemd/system/tes3mp-backup.service /etc/systemd/system/tes3mp-backup.timer
+    systemctl daemon-reload
+  fi
+  local port; port="$(get_cfg port 2>/dev/null || true)"
+  if [[ -n "$port" ]]; then
+    if command -v ufw >/dev/null; then ufw delete allow "$port/udp" >/dev/null 2>&1 || true; fi
+    if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+      firewall-cmd --permanent --remove-port="$port/udp" >/dev/null 2>&1 || true
+      firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -f /usr/local/bin/tes3mpctl /etc/default/tes3mp
+  if [[ $purge -eq 1 ]]; then
+    rm -rf "${DIR:?}"
+    userdel "$RUN_USER" 2>/dev/null || true
+    echo "TES3MP and all its data were removed."
+  else
+    rm -rf "${DIR:?}/releases" "${DIR:?}/current" "${DIR:?}/bin"
+    echo "TES3MP was removed. World data, config and backups are still in $DIR;"
+    echo "running install.sh again picks them up. Delete $DIR to remove them."
+  fi
 }
 
 cmd_run() {
@@ -141,16 +356,24 @@ cmd_run() {
 }
 
 case "${1:-}" in
-  status)  cmd_status ;;
-  start|stop|restart) need_root "$1"; have_systemd || die "no systemd service installed; use: tes3mpctl run"; systemctl "$1" "$UNIT" ;;
-  logs)    shift; if have_systemd; then journalctl -a -u "$UNIT" --no-pager -n 200 "$@"; else find "$DIR/home/.config/openmw" -name '*.log' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2- | xargs -r tail -n 200; fi ;;
-  run)     cmd_run ;;
-  backup)  cmd_backup ;;
-  backups) ls -lh "$BACKUPS"/tes3mp-*.tar.gz 2>/dev/null || echo "No backups yet." ;;
-  restore) shift; cmd_restore "$@" ;;
-  config)  shift; cmd_config "$@" ;;
-  update)  shift; cmd_update "$@" ;;
-  version) echo "${TES3MP_VERSION:-unknown}" ;;
+  status)    cmd_status ;;
+  start|stop|restart)
+    need_root "$1"
+    [[ $IN_DOCKER -eq 0 ]] || die "in Docker, use: docker restart <container>"
+    have_systemd || die "no systemd service installed; use: tes3mpctl run"
+    systemctl "$1" "$UNIT" ;;
+  logs)      shift; if have_systemd; then journalctl -a -u "$UNIT" --no-pager -n 200 "$@"; else find "$DIR/home/.config/openmw" -name '*.log' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2- | xargs -r tail -n 200; fi ;;
+  run)       cmd_run ;;
+  players)   cmd_players ;;
+  admin)     shift; cmd_admin "$@" ;;
+  script|scripts) shift; cmd_script "$@" ;;
+  backup)    cmd_backup ;;
+  backups)   ls -lh "$BACKUPS"/tes3mp-*.tar.gz 2>/dev/null || echo "No backups yet." ;;
+  restore)   shift; cmd_restore "$@" ;;
+  config)    shift; cmd_config "$@" ;;
+  update)    shift; cmd_update "$@" ;;
+  uninstall) shift; cmd_uninstall "$@" ;;
+  version)   installed_version ;;
   -h|--help|help|"") usage ;;
   *) usage; exit 1 ;;
 esac
