@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: ShellCheck
+        run: shellcheck install.sh start.sh scripts/tes3mpctl docker/entrypoint.sh
+
+  install:
+    name: install on ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12
+          - debian:13
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - fedora:latest
+          - rockylinux/rockylinux:9
+          - archlinux:latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install
+        run: bash install.sh --yes --no-service --no-firewall --name "CI test" --password ci
+      - name: Re-run (must be idempotent)
+        run: bash install.sh --yes --no-service --no-firewall --max-players 8
+      - name: Check config
+        run: |
+          grep -qx 'hostname = CI test' /opt/tes3mp/config/tes3mp-server.cfg
+          grep -qx 'maximumPlayers = 8' /opt/tes3mp/config/tes3mp-server.cfg
+          grep -qx 'home = /opt/tes3mp/server' /opt/tes3mp/config/tes3mp-server.cfg
+      - name: Server starts
+        run: |
+          timeout 15 tes3mpctl run > server.log 2>&1 || true
+          cat server.log
+          grep -q 'Called "OnServerPostInit"' server.log
+          if grep -q 'Lua script .* error' server.log; then exit 1; fi
+      - name: Backup and restore
+        run: |
+          tes3mpctl backup
+          tes3mpctl restore "$(find /opt/tes3mp/backups -name 'tes3mp-*.tar.gz' | head -n1)"
+
+  systemd:
+    name: install as a systemd service
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install
+        run: sudo bash install.sh --yes --no-firewall --name "CI systemd"
+      - name: Service is running
+        run: |
+          sleep 5
+          systemctl is-active tes3mp
+          systemctl is-enabled tes3mp-backup.timer
+          sudo tes3mpctl status
+          sudo journalctl -a -u tes3mp --no-pager | grep -q 'OnServerPostInit'
+      - name: Restart survives
+        run: |
+          sudo tes3mpctl config set maximumPlayers 4
+          sudo tes3mpctl restart
+          sleep 5
+          systemctl is-active tes3mp
+      - name: Logs on failure
+        if: failure()
+        run: sudo journalctl -a -u tes3mp --no-pager -n 100
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: tes3mp:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
+        run: |
+          docker run -d --name t -e TES3MP_NAME="CI docker" -v tdata:/data tes3mp:ci
+          for _ in $(seq 1 20); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' t)" = healthy ] && break
+            sleep 3
+          done
+          docker logs t
+          [ "$(docker inspect -f '{{.State.Health.Status}}' t)" = healthy ]
+          docker exec t tes3mp backup
+          docker stop t
+          docker logs t 2>&1 | grep -q 'Quitting peacefully'
