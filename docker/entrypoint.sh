@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Container entrypoint for the TES3MP image.
 #   tes3mp server   (default) seed /data, apply TES3MP_* settings, run the server
-#   tes3mp backup   write /data/backups/tes3mp-<date>.tar.gz
+#   tes3mp backup   same as: tes3mpctl backup
 #   tes3mp shell    open a shell
+#   anything else   run as a command, e.g. tes3mpctl admin NAME
 set -Eeuo pipefail
+# Backups and the config hold the server password: keep them private.
+umask 027
 
 APP=/opt/tes3mp
 DATA=/data
 CFG="$DATA/config/tes3mp-server.cfg"
 PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"
-KEEP="${TES3MP_BACKUP_KEEP:-14}"
+BACKUP_HOURS="${TES3MP_BACKUP_INTERVAL:-24}"
 
 log() { printf '[entrypoint] %s\n' "$*"; }
 
@@ -56,16 +59,15 @@ prepare() {
   if [[ $EUID -eq 0 ]]; then chown "$PUID:$PGID" "$DATA"/{config,home,backups} "$CFG"; fi
 }
 
-backup() {
-  local file
-  file="$DATA/backups/tes3mp-$(date +%Y%m%d-%H%M%S).tar.gz"
-  tar -czf "$file.part" -C "$DATA" server/data config
-  mv "$file.part" "$file"
-  log "backup written: $file"
-  if [[ "$KEEP" -gt 0 ]]; then
-    find "$DATA/backups" -maxdepth 1 -name 'tes3mp-*.tar.gz' -printf '%f\n' | sort -r | tail -n +"$((KEEP + 1))" \
-      | while read -r old; do rm -f "$DATA/backups/$old"; done
-  fi
+# Back up every TES3MP_BACKUP_INTERVAL hours while the server runs (0 turns it off).
+start_backup_loop() {
+  [[ "$BACKUP_HOURS" =~ ^[0-9]+$ && "$BACKUP_HOURS" -gt 0 ]] || return 0
+  log "automatic backups every $BACKUP_HOURS h to $DATA/backups (keeping ${TES3MP_BACKUP_KEEP:-14})"
+  (
+    while sleep "$((BACKUP_HOURS * 3600))"; do
+      tes3mpctl backup | sed 's/^/[backup] /' || log "backup failed"
+    done
+  ) &
 }
 
 case "${1:-server}" in
@@ -74,10 +76,11 @@ case "${1:-server}" in
     log "starting TES3MP $(cat "$APP/VERSION") as '$(awk -F' *= *' '/^hostname/{print $2; exit}' "$CFG")' on UDP ${TES3MP_PORT:-25565}"
     cd "$APP"
     # Run the binary directly (not the bash wrapper) so it receives SIGTERM and shuts down cleanly.
+    start_backup_loop
     export LD_LIBRARY_PATH="$APP/lib"
     as_user "$APP/tes3mp-server.x86_64"
     ;;
-  backup) backup ;;
+  backup) exec tes3mpctl backup ;;
   shell)  exec bash ;;
   *)      exec "$@" ;;
 esac
