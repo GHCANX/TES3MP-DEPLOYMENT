@@ -4,7 +4,7 @@
 FROM ubuntu:24.04
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl libluajit-5.1-2 tini \
+ && apt-get install -y --no-install-recommends ca-certificates curl jq luajit libluajit-5.1-2 tini \
  && rm -rf /var/lib/apt/lists/*
 
 COPY versions.env /opt/versions.env
@@ -24,9 +24,16 @@ RUN userdel -r ubuntu 2>/dev/null; useradd --system --uid 1000 --user-group --ho
  && mkdir -p /data && chown tes3mp:tes3mp /data
 
 COPY docker/entrypoint.sh /usr/local/bin/tes3mp
-RUN chmod 0755 /usr/local/bin/tes3mp
+COPY scripts/tes3mpctl /usr/local/bin/tes3mpctl
+RUN chmod 0755 /usr/local/bin/tes3mp /usr/local/bin/tes3mpctl
 
-ENV TES3MP_PORT=25565
+# tes3mpctl (admin, script, backup, restore, ...) works inside the container with these paths.
+ENV TES3MP_PORT=25565 \
+    TES3MP_IN_CONTAINER=1 \
+    TES3MP_DIR=/opt/tes3mp \
+    TES3MP_SERVER_DIR=/data/server \
+    TES3MP_CONFIG=/data/config/tes3mp-server.cfg \
+    TES3MP_BACKUPS=/data/backups
 VOLUME /data
 EXPOSE 25565/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \

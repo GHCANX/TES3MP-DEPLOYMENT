@@ -15,6 +15,7 @@ services:
       TES3MP_MASTER: "true"       # false hides it from the public server browser
       TES3MP_LOG_LEVEL: "1"
       TES3MP_PORT: "25565"
+      TES3MP_BACKUP_INTERVAL: "24"  # hours between automatic backups, 0 = off
       TES3MP_BACKUP_KEEP: "14"
     volumes:
       - tes3mp-data:/data

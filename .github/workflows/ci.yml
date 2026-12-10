@@ -47,12 +47,46 @@ jobs:
         run: |
           timeout 15 tes3mpctl run > server.log 2>&1 || true
           cat server.log
+          sleep 1
+          if grep -qs "^tes3mp-server" /proc/[0-9]*/comm; then echo "server still running after stop"; exit 1; fi
           grep -q 'Called "OnServerPostInit"' server.log
           if grep -q 'Lua script .* error' server.log; then exit 1; fi
+      - name: Custom scripts (mods)
+        run: |
+          printf 'customEventHooks.registerHandler("OnServerPostInit", function() tes3mp.LogMessage(enumerations.log.INFO, "CI MOD LOADED") end)\n' > /tmp/cimod.lua
+          printf 'this is (not lua\n' > /tmp/bad.lua
+          tes3mpctl script add /tmp/cimod.lua
+          if tes3mpctl script add /tmp/bad.lua; then echo "accepted invalid Lua"; exit 1; fi
+          tes3mpctl script list > scripts.txt
+          cat scripts.txt /opt/tes3mp/server/scripts/customScripts.lua
+          grep -qx cimod scripts.txt
+          timeout 15 tes3mpctl run > mod.log 2>&1 || true
+          cat mod.log
+          grep -q 'CI MOD LOADED' mod.log
+      - name: Staff ranks
+        run: |
+          mkdir -p /opt/tes3mp/server/data/player
+          printf '{"settings":{"staffRank":0}}' > "/opt/tes3mp/server/data/player/CI Player.json"
+          tes3mpctl admin "ci player" 3
+          tes3mpctl players | grep -q 'CI Player *owner'
       - name: Backup and restore
         run: |
           tes3mpctl backup
-          tes3mpctl restore "$(find /opt/tes3mp/backups -name 'tes3mp-*.tar.gz' | head -n1)"
+          b="$(find /opt/tes3mp/backups -name 'tes3mp-*.tar.gz' | head -n1)"
+          tar -tzf "$b" | grep -q 'scripts/custom/cimod.lua'
+          tes3mpctl script remove cimod
+          tes3mpctl restore "$b"
+          tes3mpctl script list > scripts.txt
+          grep -qx cimod scripts.txt
+      - name: Uninstall keeps data, purge removes it
+        run: |
+          tes3mpctl uninstall --yes
+          test -f "/opt/tes3mp/server/data/player/CI Player.json"
+          test ! -e /opt/tes3mp/releases
+          bash install.sh --yes --no-service --no-firewall
+          tes3mpctl players | grep -q 'CI Player'
+          /opt/tes3mp/bin/tes3mpctl uninstall --purge --yes
+          test ! -e /opt/tes3mp
 
   systemd:
     name: install as a systemd service
@@ -101,5 +135,9 @@ jobs:
           docker logs tes3mp-ci
           [ "$(docker inspect -f '{{.State.Health.Status}}' tes3mp-ci)" = healthy ]
           docker exec tes3mp-ci tes3mp backup
+          docker exec tes3mp-ci tes3mpctl status
+          docker exec tes3mp-ci sh -c 'printf "{\"settings\":{\"staffRank\":0}}" > /data/server/data/player/Alice.json'
+          docker exec tes3mp-ci tes3mpctl admin alice
+          docker exec tes3mp-ci tes3mpctl players | grep -q 'Alice *admin'
           docker stop tes3mp-ci
           docker logs tes3mp-ci 2>&1 | grep -q 'Quitting peacefully'

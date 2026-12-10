@@ -16,7 +16,8 @@ All settings are environment variables. They are applied every time the containe
 | `TES3MP_MAX_PLAYERS` | 64 | |
 | `TES3MP_MASTER` | true | `false` hides it from the public server browser |
 | `TES3MP_LOG_LEVEL` | 1 | 0 verbose ... 4 fatal only |
-| `TES3MP_BACKUP_KEEP` | 14 | Backups kept by `tes3mp backup` |
+| `TES3MP_BACKUP_INTERVAL` | 24 | Hours between automatic backups, 0 turns them off |
+| `TES3MP_BACKUP_KEEP` | 14 | Backups kept |
 | `PUID` / `PGID` | 1000 | Owner of the files in `/data` (useful with bind mounts) |
 
 Anything else can be edited directly in `/data/config/tes3mp-server.cfg`.
@@ -31,23 +32,33 @@ Anything else can be edited directly in `/data/config/tes3mp-server.cfg`.
 
 To use a folder on the host instead of a named volume, replace `tes3mp-data:/data` with `./data:/data`.
 
-## Backups
+## Managing the server
+
+`tes3mpctl` is in the image:
 
 ```bash
-docker exec tes3mp tes3mp backup
+docker exec tes3mp tes3mpctl status
+docker exec tes3mp tes3mpctl admin "Player Name"
+docker exec tes3mp tes3mpctl script add https://github.com/<user>/<repo>/blob/main/someScript.lua
+docker restart tes3mp
 ```
 
-For a daily backup, add a cron job on the host:
+See [mods-and-admins.md](mods-and-admins.md).
 
-```
-0 5 * * * docker exec tes3mp tes3mp backup
+## Backups
+
+The container backs up world data, config and custom scripts every `TES3MP_BACKUP_INTERVAL` hours. For one now:
+
+```bash
+docker exec tes3mp tes3mpctl backup
+docker exec tes3mp tes3mpctl backups
 ```
 
-To restore, stop the container, extract a backup over `/data`, and start it again:
+To restore, stop the server and run the restore in a one-off container:
 
 ```bash
 docker compose stop
-docker run --rm -v tes3mp-data:/data -w /data ubuntu tar -xzf /data/backups/tes3mp-YYYYMMDD-HHMMSS.tar.gz
+docker compose run --rm tes3mp tes3mpctl restore tes3mp-YYYYMMDD-HHMMSS.tar.gz
 docker compose start
 ```
 

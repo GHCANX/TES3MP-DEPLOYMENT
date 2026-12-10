@@ -34,6 +34,7 @@ Running it again is safe. It keeps your world and only changes the settings you 
 | `--max-players N` | 64 | |
 | `--private` | public | Hide from the public server browser |
 | `--no-firewall` / `--no-service` / `--no-backups` | | Skip those parts |
+| `--auto-updates` | off | Turn on automatic OS security updates |
 | `--yes` | | Never prompt (for automation, cloud-init) |
 
 See `install.sh --help` for all of them. Each also has an environment variable (`TES3MP_NAME`, `TES3MP_PASSWORD`, ...).
@@ -48,7 +49,12 @@ sudo tes3mpctl config set hostname "New name" && sudo tes3mpctl restart
 sudo tes3mpctl backup            # backups go to /opt/tes3mp/backups
 sudo tes3mpctl restore tes3mp-20261210-090000.tar.gz
 sudo tes3mpctl update            # back up, then re-run the latest installer
+sudo tes3mpctl admin "Player Name"         # make a player an admin
+sudo tes3mpctl script add <url-or-file>    # install a Lua mod script
+sudo tes3mpctl uninstall         # remove the program, keep world data (--purge removes everything)
 ```
+
+More on staff ranks and mods in [docs/mods-and-admins.md](docs/mods-and-admins.md).
 
 | Path | What |
 |---|---|
@@ -74,7 +80,7 @@ docker run -d --name tes3mp --restart unless-stopped \
   ghcr.io/ghcanx/tes3mp-deployment:latest
 ```
 
-Back up with `docker exec tes3mp tes3mp backup` (written to `/data/backups` in the volume). More in [docs/docker.md](docs/docker.md).
+The container backs itself up every 24 hours to `/data/backups`, and `tes3mpctl` works inside it, e.g. `docker exec tes3mp tes3mpctl admin "Player Name"`. More in [docs/docker.md](docs/docker.md).
 
 ## Hosting guides
 
