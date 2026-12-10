@@ -147,9 +147,12 @@ install_packages() {
       ;;
     dnf)
       if [[ $UPGRADE_SYSTEM -eq 1 ]]; then dnf upgrade -y -q; fi
-      if ! dnf install -y -q ca-certificates curl tar gzip findutils gawk util-linux luajit shadow-utils; then
+      # Images with curl-minimal conflict with the full curl package, so only add curl if missing.
+      local pkgs=(ca-certificates tar gzip findutils gawk util-linux bzip2-libs luajit shadow-utils)
+      command -v curl >/dev/null || pkgs+=(curl)
+      if ! dnf install -y -q "${pkgs[@]}"; then
         # RHEL, Rocky and Alma ship luajit in EPEL.
-        dnf install -y -q epel-release && dnf install -y -q ca-certificates curl tar gzip findutils gawk util-linux luajit shadow-utils
+        dnf install -y -q epel-release && dnf install -y -q "${pkgs[@]}"
       fi
       ;;
     pacman)
@@ -220,6 +223,16 @@ else
   mv "$SRC" "$RELEASE_DIR"
   rm -rf "$TMP"
 fi
+
+# The build is linked against Debian library names. Fedora/RHEL name bzip2's
+# library libbz2.so.1 instead of libbz2.so.1.0, so point the bundled lib dir at it.
+if [[ ! -e "$RELEASE_DIR/lib/libbz2.so.1.0" ]] && ! ldconfig -p 2>/dev/null | grep -q 'libbz2\.so\.1\.0 '; then
+  for f in /usr/lib64/libbz2.so.1 /usr/lib/x86_64-linux-gnu/libbz2.so.1 /usr/lib/libbz2.so.1 /lib64/libbz2.so.1; do
+    if [[ -e "$f" ]]; then ln -sfn "$f" "$RELEASE_DIR/lib/libbz2.so.1.0"; break; fi
+  done
+fi
+MISSING="$(cd "$RELEASE_DIR" && LD_LIBRARY_PATH=./lib ldd ./tes3mp-server.x86_64 2>/dev/null | awk '/not found/{print $1}' | tr '\n' ' ' || true)"
+[[ -z "$MISSING" ]] || die "the server is missing system libraries: $MISSING"
 
 # World data and CoreScripts live outside the release so upgrades keep them.
 if [[ ! -d "$INSTALL_DIR/server" ]]; then
